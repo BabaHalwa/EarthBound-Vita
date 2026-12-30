@@ -39,3 +39,5 @@ menu opening uses pause.mp3; Alternate confirmation currently also uses
 yes.mp3 because no separate alternate asset was supplied. Closing uses
 the existing music fade. FFmpeg and libx264 are offline conversion tools.
 No Mother 3 startup music or video is included.
+
+Herringway and ebsrc contributors provided the EarthBound USA RAM-label and control-flow references used to identify battle and scripted-camera presentation. No disassembly implementation is incorporated. Reference revision c51104fc80641c14a26983a6b0d5a45210c9481d.

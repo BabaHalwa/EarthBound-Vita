@@ -206,14 +206,15 @@ for frame in range(last_frame+1):
     sprite_count += lib.eb_overdraw_restored_objects()
     overlays += bool(lib.eb_overdraw_overlay_lines())
     unsafe_overlays += bool(lib.eb_overdraw_unsafe_overlay())
-    if tag == 'return' and frame in (12875,12900):
-        assert lib.eb_overdraw_waiting(), frame
+    if tag == 'route' and frame in (11560,11570,11595,12650):
+        assert lib.eb_overdraw_scene() and not base, frame
+    if lib.eb_overdraw_scene():
+        assert not base and not lib.eb_overdraw_field_lines() and not lib.eb_overdraw_replay_lines(), frame
+        continue
     if tag == 'return' and frame in (12925,12950,13000,13050,13100):
         assert lib.eb_overdraw_field_lines() == 224 and not lib.eb_overdraw_waiting(), frame
-    if tag == 'route' and frame in (11570,11595,12400,12500,12550,12600,12700,12750,13500):
+    if tag == 'route' and frame in (12400,12500,12550,12600,12700,12750,13500):
         assert lib.eb_overdraw_field_lines() == 224 and not lib.eb_overdraw_waiting(), frame
-    if tag == 'route' and frame in (11560,12650):
-        assert lib.eb_overdraw_waiting(), frame
     if tag == 'route' and frame in (18355,18356,18368,18636):
         assert lib.eb_overdraw_restored_objects(), frame
     if tag in ('indoor-ui','outdoor-ui'):

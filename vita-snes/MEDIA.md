@@ -1,12 +1,12 @@
-# EarthBound test media
+# EarthBound media
 
 The project owner confirmed ownership of sound/menu-music.mp3, all effects
 in sound/, and video/earthbound-intro.mp4, and authorized conversion, use
-and packaging in this project and its test VPK. These assets retain their
+and packaging in this project and its release VPK. These assets retain their
 author's rights. They are not relicensed under dependency licenses.
 
-Run bash vita-snes/prepare_media.sh; build-wide-research.sh calls it.
-The output is build-earthbound-wide/media. VPK playback reads app0:media.
+The release build runs bash vita-snes/prepare_media.sh.
+The output is build-earthbound-release/media. VPK playback reads app0:media.
 Menu audio is stereo signed 16-bit little-endian PCM at 48 kHz.
 menu-music.mp3 becomes menutheme.pcm; yes.mp3 becomes yes.pcm and confirm.pcm;
 no.mp3 becomes no.pcm; pause.mp3 becomes pause.pcm. Navigation uses yes at
@@ -22,7 +22,7 @@ Cross/Start skipping and interrupted-playback recovery, before core/audio
 startup. System > Startup Intro disables it. Decoder status persists in
 earthbound.log. Hardware decoding, loudness and skip timing need Vita tests.
 
-00.09 keeps native rendering and saves unchanged. Menu animation time is
+Menu animation time is
 excluded from the wide slide, and a stalled frame advances it at most
 50 ms. Touch taps allow 48 pixels of movement, each at most 400 ms, with
 second contact within 400 ms of first release, anywhere in the same zone.

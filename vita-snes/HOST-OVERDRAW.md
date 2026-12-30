@@ -17,7 +17,8 @@ against the native VRAM entries with the SNES screen block wrap applied.
 
 The game blanks map sectors when the tileset in the sector table at ROM
 offset 0x17a800 differs from the active tileset at $7E436E. The renderer
-uses blank tile zero for those sectors. At the outside of the map
+uses the active tileset arrangement zero for those sectors, retaining its
+4x4 subtile phase. Literal tile zero is not generally the same filler. At the outside of the map
 it uses the live tileset's arrangement zero, checked against both PPU
 layers wherever the boundary crosses the native screen.
 A camera at X=8008 can show the rightmost room without wrapping into a
@@ -40,7 +41,7 @@ palette, tile index, size, flips and depth. It restores the native sprite
 list before returning. Objects absent from the game's sprite generation
 remain unavailable. This hook does not change the ROM or guest state.
 
-The field check selects a rendering method. It tests world scroll, display registers and tile matches. The live PPU path handles the other
+The scene policy in PRESENTATION.md gates the field renderer. It tests world scroll, display registers and tile matches. The earlier live PPU path handled other
 layouts, including non-field menus, fades, windows, color math and affine backgrounds.
 It replays each native raster segment into padded scratch buffers, shifting
 scroll and clipping coordinates and extending the horizontal drawing limit.
@@ -50,8 +51,13 @@ tilemaps outside the original screen, producing visible duplicates and seams.
 
 ## Reproduction on Linux or WSL
 
-Run bash vita-snes/build-host-overdraw.sh. Use the stock Linux Snes9x 2005
-library from the same revision in build-snes-host/core. With one USA ROM in
+Run bash vita-snes/build-host-overdraw.sh. Build the stock Linux Snes9x 2005
+library from the same revision with these commands in the release source folder.
+
+    mkdir -p build-snes-host/core
+    cp -a third-party/snes9x2005/. build-snes-host/core/
+    make -C build-snes-host/core -j2 platform=unix
+ With one USA ROM in
 rom/, run these commands from the repository root.
 
     python3 vita-snes/host_overdraw_scenario.py build-snes-host/core/snes9x2005_libretro.so rom/*.sfc route normal
@@ -132,3 +138,19 @@ X=2064. It is already 12 pixels inside the expanded area at frame 19653.
 This differs from a lost OAM piece. The game allocates an object slot,
 graphics resources and a script together. The renderer cannot safely
 run those scripts early or supply an actor that the game has not created.
+
+## Local save-suite boundary regression
+
+The 8 KiB battery-save suite exposed native comparisons failing where
+neighboring sectors select another tileset. At the Brick Road boundary,
+33 native tiles use arrangement-zero tile $0D4B, not zero; Dungeon Man
+has 261 matching examples, and the Lost Underworld boundary has 32
+using $0867. Every recorded mismatch matched the appropriate subtile
+of arrangement zero. The field validator remains mandatory.
+
+The PPU scratch pass now restricts the dedicated BG3 interface layout
+(mode 1, SCBase $7C00, NameBase $6000, 32 columns, scroll 0/1) to
+the original viewport and intersects any existing layer windows.
+This removes startup-panel duplication; some battle margin fragments
+remain. No actor activation or game-state changes are made. Private
+fixtures, captures and detailed local results stay outside source.

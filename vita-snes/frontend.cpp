@@ -49,6 +49,12 @@ extern "C" unsigned eb_overdraw_overlay_lines();
 extern "C" unsigned eb_overdraw_unsafe_overlay();
 extern "C" unsigned eb_overdraw_masked_tiles();
 extern "C" unsigned eb_overdraw_restored_objects();
+extern "C" void eb_overdraw_profile(unsigned);
+extern "C" const unsigned* eb_overdraw_timings();
+extern "C" unsigned eb_overdraw_scene();
+extern "C" unsigned eb_overdraw_passes();
+extern "C" unsigned eb_overdraw_signals();
+extern "C" void eb_overdraw_reset_scene();
 #include "wide_slide.h"
 #endif
 #include "data_dir.h"
@@ -80,6 +86,27 @@ bool wide_enabled=false, wide_visible=false, wide_guides=false;
 eb::WideSlide wide_slide;
 bool square_consumed=false;
 uint64_t wide_counts[5]{}, wide_time=0, wide_peak=0, wide_frames=0;
+struct FrameTiming {
+    uint64_t native=0, scene=0, sprites=0, scenery=0, compose=0;
+    uint64_t upload=0, wait=0, present=0, audio=0, maintenance=0;
+    uint64_t run=0, peak=0, idle=0, input=0, audio_control=0, storage=0;
+    unsigned frames=0, presented=0, extended=0, over_budget=0;
+    unsigned fast_frames=0, field_frames=0, audio_inactive=0;
+    uint64_t started=0;
+    void report(diagnostic::Buffer& log, uint64_t now) {
+        if (!frames) return;
+        const double fps = now>started ? frames*1000000.0/(now-started) : 0;
+        auto avg = [&](uint64_t total) { return unsigned(total / frames); };
+        log.print("interval frames=%u fps=%.2f field=%u fast=%u presented=%u extended=%u over_budget=%u audio_inactive=%u\n",
+            frames,fps,field_frames,fast_frames,presented,extended,over_budget,audio_inactive);
+        log.print("mean_us run=%u peak_run=%u core=%u native_ppu=%u scene=%u sprites=%u scenery=%u compose=%u upload=%u gpu_wait=%u present=%u audio=%u maintenance=%u input=%u audio_control=%u storage=%u sleep=%u\n",
+            avg(run),unsigned(peak),avg(run-std::min(run,native+scene+sprites+scenery+compose+upload+wait+present+audio)),
+            avg(native),avg(scene),avg(sprites),avg(scenery),avg(compose),avg(upload),avg(wait),avg(present),avg(audio),avg(maintenance),avg(input),avg(audio_control),avg(storage),avg(idle));
+        *this={};
+    }
+} timing;
+bool profiling=false;
+uint64_t clock_us() { return sceKernelGetProcessTimeWide(); }
 uint64_t field_lines=0, replay_lines=0, mismatch_lines=0;
 uint64_t waiting_frames=0, masked_tiles=0, recovered_objects=0;
 uint64_t overlay_frames=0, overlay_fallbacks=0;
@@ -222,6 +249,7 @@ bool state_load(unsigned index) {
     std::vector<uint8_t> battery;if(ram&&sz)battery.assign(ram,ram+sz);
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
     eb_overdraw_begin(0);
+    eb_overdraw_reset_scene();
     wide_slide={};
     wide_visible=false;
 #endif
@@ -284,7 +312,7 @@ bool environment(unsigned cmd,void* data) {
     default:return false;}
 }
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
-void apply_wide_setting(const char* control){
+void apply_wide_setting(const char* control, bool notify=true){
     if(rom_hash!=supported_rom){
         qmenu.settings.widescreen=0;
         qmenu.notify("Wide view requires the tested USA ROM");
@@ -292,7 +320,7 @@ void apply_wide_setting(const char* control){
     }
     wide_slide.pause(sceKernelGetProcessTimeWide());
     wide_enabled=qmenu.settings.widescreen!=0;
-    qmenu.notify(wide_enabled?"Experimental wide view ON":"Experimental wide view OFF");
+    if(notify) qmenu.notify(wide_enabled ? "Widescreen On" : "Widescreen Off");
     char line[80];
     std::snprintf(line,sizeof line,"wide toggle=%s control=%s\n",wide_enabled?"on":"off",control);
     log_writer.critical(line);
@@ -303,8 +331,8 @@ void toggle_wide(const char* control){
     apply_wide_setting(control);
 }
 #endif
-void present(){
-    if(rendered)vita2d_wait_rendering_done();
+void present(bool texture_ready=false){
+    if(rendered && !texture_ready)vita2d_wait_rendering_done();
     vita2d_start_drawing();vita2d_clear_screen();
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
     if(wide_visible && wide_texture && !qmenu.open && qmenu.position<=0){
@@ -341,7 +369,10 @@ void present(){
 }
 void video(const void* pixels,unsigned w,unsigned h,size_t pitch) {
     if(!pixels||!present_frame||!w||!h||w>512||h>512||pitch<w*2)return;
+    const uint64_t before_wait=profiling?clock_us():0;
     if(rendered)vita2d_wait_rendering_done();
+    const uint64_t upload_start=profiling?clock_us():0;
+    if(profiling)timing.wait+=upload_start-before_wait;
     if(!texture||w!=width||h!=height){if(texture)vita2d_free_texture(texture);texture=vita2d_create_empty_texture_format(w,h,SCE_GXM_TEXTURE_FORMAT_R5G6B5);width=w;height=h;if(!texture)return;}
     auto filter=settings.linear?SCE_GXM_TEXTURE_FILTER_LINEAR:SCE_GXM_TEXTURE_FILTER_POINT;
     vita2d_texture_set_filters(texture,filter,filter);
@@ -351,43 +382,59 @@ void video(const void* pixels,unsigned w,unsigned h,size_t pitch) {
     wide_visible=false;
     waiting_for_map=wide_attempt && eb_overdraw_waiting();
     closing_overlay=wide_attempt && eb_overdraw_unsafe_overlay();
-    if(closing_overlay && wide_slide.active() && wide_texture && w==256 && h==224){
-        // Keep the last valid sides only for the closing slide. Always
-        // show the current text, including new letters and cursor changes.
-        auto* target=static_cast<uint8_t*>(vita2d_texture_get_datap(wide_texture));
-        const unsigned row_bytes=vita2d_texture_get_stride(wide_texture);
-        if(target && row_bytes>=684){
-            for(unsigned y=0;y<224;++y)
-                std::memcpy(target+y*row_bytes+86,dst+y*stride,512);
-            wide_visible=true;
+    bool native_scene=eb_overdraw_scene()!=0;
+    bool got_edges=false;
+    if(w==256 && h==224 && (wide_enabled || wide_slide.active())){
+        if(!wide_texture){
+            wide_texture=vita2d_create_empty_texture_format(342,224,SCE_GXM_TEXTURE_FORMAT_R5G6B5);
+            if(wide_texture){auto* blank=vita2d_texture_get_datap(wide_texture);if(blank)std::memset(blank,0,vita2d_texture_get_stride(wide_texture)*224);}
         }
-    }else if(wide_attempt && !waiting_for_map && w==256 && h==224){
-        const auto* expanded=eb_overdraw_get();
-        if(expanded){
-            if(!wide_texture)
-                wide_texture=vita2d_create_empty_texture_format(342,224,SCE_GXM_TEXTURE_FORMAT_R5G6B5);
-            if(wide_texture){
-                auto* target=static_cast<uint8_t*>(vita2d_texture_get_datap(wide_texture));
-                const unsigned row_bytes=vita2d_texture_get_stride(wide_texture);
-                if(target && row_bytes>=684){
-                    vita2d_texture_set_filters(wide_texture,filter,filter);
-                    for(unsigned y=0;y<224;++y)
-                        std::memcpy(target+y*row_bytes,expanded+y*360,684);
-                    wide_visible=true;
+        if(wide_texture){
+            auto* target=static_cast<uint8_t*>(vita2d_texture_get_datap(wide_texture));
+            const unsigned row_bytes=vita2d_texture_get_stride(wide_texture);
+            if(target && row_bytes>=684){
+                vita2d_texture_set_filters(wide_texture,filter,filter);
+                const auto* expanded=wide_attempt && !native_scene && !waiting_for_map && !closing_overlay ? eb_overdraw_get():nullptr;
+                if(expanded){
+                    for(unsigned y=0;y<224;++y)std::memcpy(target+y*row_bytes,expanded+y*360,684);
+                    got_edges=true;
                 }
+                // Closing uses cached sides with live native pixels. It does
+                // not require another extended render during battle/effects.
+                for(unsigned y=0;y<224;++y) {
+                    if(got_edges)std::memcpy(target+y*row_bytes,expanded+y*360,684);
+                    else std::memcpy(target+y*row_bytes+86,dst+y*stride,512);
+                }
+                wide_visible=true;
             }
-            wide_upload_failed=!wide_visible;
         }
+        wide_upload_failed=!wide_visible;
+        wide_slide.update(sceKernelGetProcessTimeWide(),wide_enabled && !native_scene && got_edges);
     }
-    if(wide_visible){
-        wide_slide.update(sceKernelGetProcessTimeWide(),wide_enabled && !closing_overlay);
-        wide_visible=wide_slide.active();
-    }else if(wide_attempt)wide_slide={};
+
 #endif
-    present();
+    const uint64_t present_start=profiling?clock_us():0;
+    if(profiling)timing.upload+=present_start-upload_start;
+    present(true);
+    if(profiling){
+        timing.present+=clock_us()-present_start;
+        ++timing.presented;
+    }
 }
-void sample(int16_t l,int16_t r){++audio_frames;if(!fast||qmenu.settings.fast_audio){int16_t p[]={l,r};audio.push(p,1);}}
-size_t batch(const int16_t* p,size_t n){++audio_callbacks;audio_frames+=n;if(!fast||qmenu.settings.fast_audio)audio.push(p,n);return n;}
+size_t batch(const int16_t* p,size_t n){
+    ++audio_callbacks;
+    audio_frames+=n;
+    if(!fast||qmenu.settings.fast_audio){
+        const uint64_t started=profiling?clock_us():0;
+        audio.push(p,n);
+        if(profiling)timing.audio+=clock_us()-started;
+    }
+    return n;
+}
+void sample(int16_t l,int16_t r){
+    int16_t p[]={l,r};
+    batch(p,1);
+}
 void poll(){}
 int16_t input(unsigned port,unsigned device,unsigned,unsigned id){return !port&&device==RETRO_DEVICE_JOYPAD&&id<12&&(guest_buttons&(1u<<id))?1:0;}
 int power_event(int,int,int flags,void*) {
@@ -418,7 +465,7 @@ void save_thumbnail(unsigned index){
 bool erase_state(unsigned index){
     auto path=state_path(index);bool ok=true;for(const auto& file:{path,path+".bak",path+".thumb",path+".thumb.bak",path+".time",path+".time.bak"})if(!missing_file(file)&&sceIoRemove(file.c_str())<0)ok=false;return ok;
 }
-void log_stats(const char* event,uint64_t elapsed){char text[2048];diagnostic::Buffer b(text,sizeof text);b.print("event=%s elapsed_us=%llu frames=%llu core_fps=%.6f rate=%.1f slow_frames=%llu longest_frame_us=%llu callbacks=%llu source_frames=%llu gxm_failures=%u sram_ok=%u log_failures=%u log_error=%08x\n",event,(unsigned long long)elapsed,(unsigned long long)frame_count,core_fps,core_rate,(unsigned long long)slow_frames,(unsigned long long)longest,(unsigned long long)audio_callbacks,(unsigned long long)audio_frames,gxm_failures,unsigned(sram_ok),log_writer.failures(),unsigned(log_writer.error()));audio.log(&b);
+void log_stats(const char* event,uint64_t elapsed){char text[3072];diagnostic::Buffer b(text,sizeof text);b.print("event=%s elapsed_us=%llu frames=%llu core_fps=%.6f rate=%.1f slow_frames=%llu longest_frame_us=%llu callbacks=%llu source_frames=%llu gxm_failures=%u sram_ok=%u log_failures=%u log_error=%08x\n",event,(unsigned long long)elapsed,(unsigned long long)frame_count,core_fps,core_rate,(unsigned long long)slow_frames,(unsigned long long)longest,(unsigned long long)audio_callbacks,(unsigned long long)audio_frames,gxm_failures,unsigned(sram_ok),log_writer.failures(),unsigned(log_writer.error()));audio.log(&b);
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
     b.print("wide enabled=%u presented=%llu incomplete=%llu geometry=%llu unsafe_clip=%llu texture_error=%llu field_lines=%llu ppu_lines=%llu map_mismatch_lines=%llu avg_us=%llu peak_us=%llu measured_fps=%.2f border_px=%.2f\n",
         unsigned(wide_enabled),(unsigned long long)wide_counts[0],(unsigned long long)wide_counts[1],
@@ -426,31 +473,28 @@ void log_stats(const char* event,uint64_t elapsed){char text[2048];diagnostic::B
         (unsigned long long)field_lines,(unsigned long long)replay_lines,(unsigned long long)mismatch_lines,
         (unsigned long long)(wide_time/std::max<uint64_t>(1,wide_frames)),(unsigned long long)wide_peak,
         measured_fps,wide_slide.border());
+    b.print("presentation scene=%u signals=%x extended_calls=%u pref=%u border_px=%.2f\n",eb_overdraw_scene(),eb_overdraw_signals(),eb_overdraw_passes(),unsigned(wide_enabled),wide_slide.border());
     b.print("wide map_wait=%llu masked_tiles=%llu recovered_obj_tiles=%llu\n",
         (unsigned long long)waiting_frames,(unsigned long long)masked_tiles,
         (unsigned long long)recovered_objects);
     b.print("wide overlay_frames=%llu overlay_fallbacks=%llu\n",
         (unsigned long long)overlay_frames,(unsigned long long)overlay_fallbacks);
 #endif
+    timing.report(b,clock_us());
     b.finish();if(!std::strcmp(event,"exit"))log_writer.critical(text);else log_writer.submit(text);}
 }
 int main(){
-    sceIoMkdir("ux0:data",0777);sceIoMkdir(root,0777);sceIoMkdir(EB_DATA_DIR "/states",0777);
+    sceIoMkdir("ux0:data",0777);sceIoMkdir(root,0777);
     log_writer.start();
-#ifdef EARTHBOUND_RELEASE
-    log_writer.critical("\n--- EarthBound v1.0.0: L+R+Square widescreen; Start+Select menu ---\n");
-#elif defined(EARTHBOUND_WIDE_EXPERIMENT)
-    log_writer.critical("\n--- EarthBound wide test 00.09: Display Wide or Square / L + R + Square or assigned touch during play ---\n");
-#else
-    log_writer.critical("\n--- EarthBound frontend themes test 00.05 ---\n");
-#endif
+    log_writer.critical("\n--- EarthBound Vita v1.1.0 | L+R+Square widescreen | Start+Select menu ---\n");
     if(vita2d_init_advanced(1024*1024)!=1){log_writer.critical("video init failed\n");log_writer.close();return 1;}
     vita2d_set_vblank_wait(0);sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     if(!qmenu.init()){log_writer.critical("quick menu assets unavailable\n");vita2d_fini();log_writer.close();return 1;}
+    sceIoMkdir(EB_DATA_DIR "/states",0777);
     front::start_touch();quick::menu_media_available=menu_media_ready();load_settings();load_menu_settings();
     if(!hash_rom()){log_writer.critical("ROM missing or unreadable\n");show_error(false);front::stop_touch();qmenu.shutdown();vita2d_fini();log_writer.close();return 1;}
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
-    if(qmenu.settings.widescreen)apply_wide_setting("startup");
+    if(qmenu.settings.widescreen)apply_wide_setting("startup",false);
 #endif
     if(qmenu.settings.startup_intro){log_writer.critical("intro begin\n");media::play_intro();log_writer.critical("intro end\n");}
     while(true){SceCtrlData skip{};sceCtrlPeekBufferPositive(0,&skip,1);if(!skip.buttons)break;sceKernelDelayThreadCB(10000);}
@@ -498,9 +542,46 @@ int main(){
     uint64_t fast_start=start,fast_frames=0,auto_elapsed=0,auto_last=0,auto_retry=0;
     unsigned auto_healthy=0,auto_interval=qmenu.settings.auto_interval;bool auto_enabled=qmenu.settings.auto_resume!=0;
     double deadline=double(start);unsigned fast_phase=0;
-    const auto restart_audio=[&]{audio.close(true);audio.set_volume(fast?settings.volume*qmenu.settings.fast_volume/100:settings.volume);if(!fast||qmenu.settings.fast_audio){if(!audio.open(unsigned(core_rate+.5)))log_writer.submit("audio restart failed; see audio error counter\n");if(fast)audio.set_accelerated(settings.fast_speed);}};
-    const auto open_menu=[&]{if(!menu_audio){audio.close(true);menu_audio=true;if(quick::menu_media_available&&!media::start_menu_audio()){media::stop_menu_audio();quick::menu_media_available=false;log_writer.submit("menu audio port unavailable\n");}}fast=false;qmenu.speed_indicator(false);guest_buttons=0;gate=true;front::reset_touch();refresh_slots();};
-    const auto toggle_fast=[&](uint64_t now){fast=!fast;fast_phase=0;fast_start=now;fast_frames=0;qmenu.speed_indicator(fast);restart_audio();deadline=double(now);};
+    const auto restart_audio=[&]{
+        audio.close(true);
+        audio.set_volume(fast?settings.volume*qmenu.settings.fast_volume/100:settings.volume);
+        if(fast && !qmenu.settings.fast_audio)return;
+        if(!audio.open(unsigned(core_rate+.5)))log_writer.submit("audio restart failed; see audio error counter\n");
+        if(fast)audio.set_accelerated(settings.fast_speed);
+    };
+    uint64_t menu_started=0, suspend_started=0;
+    const auto finish_interval=[&](const char* event){
+        if(qmenu.settings.diagnostics && timing.frames)log_stats(event,clock_us()-start);
+        timing={};
+        profiling=false;
+    };
+    const auto open_menu=[&]{
+        if(!menu_audio){
+            finish_interval("menu_enter");
+            menu_started=clock_us();
+            audio.close(true);
+            menu_audio=true;
+            if(quick::menu_media_available && !media::start_menu_audio()){
+                media::stop_menu_audio();
+                quick::menu_media_available=false;
+                log_writer.submit("menu audio port unavailable\n");
+            }
+        }
+        fast=false;
+        qmenu.speed_indicator(false);
+        guest_buttons=0;
+        gate=true;
+        front::reset_touch();
+        refresh_slots();
+    };
+    const auto toggle_fast=[&](uint64_t now){
+        finish_interval(fast?"fast_end":"fast_begin");
+        fast=!fast;fast_phase=0;fast_start=now;fast_frames=0;qmenu.speed_indicator(fast);restart_audio();
+        last_fps=last_log=fast_start=clock_us();
+        base_frames=frame_count;
+        deadline=double(last_fps);
+        log_writer.submit(fast?"mode=fast-forward\n":"mode=gameplay\n");
+    };
     const auto apply_action=[&](quick::Action action){
         if(action==quick::Action::none)return;
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
@@ -512,6 +593,7 @@ int main(){
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
             eb_overdraw_begin(0);
             wide_slide={};
+            eb_overdraw_reset_scene();
             wide_visible=false;
 #endif
             retro_reset();qmenu.status="Game restarted";return;
@@ -551,7 +633,20 @@ int main(){
     while(!exit_requested){
         sceKernelCheckCallback();SceAppMgrSystemEvent ev{};
         if(sceAppMgrReceiveSystemEvent(&ev)>=0&&ev.systemEvent==SCE_APPMGR_SYSTEMEVENT_ON_RESUME){suspended=false;power_changed=true;}
-        if(power_changed){power_changed=false;fast=false;qmenu.speed_indicator(false);guest_buttons=0;chord.reset();front::reset_touch();gate=true;audio.close(true);
+        if(power_changed){
+#ifdef EARTHBOUND_WIDE_EXPERIMENT
+            wide_slide.pause(sceKernelGetProcessTimeWide());
+#endif
+            finish_interval(suspended?"suspend":"resume");
+            if(suspended)suspend_started=clock_us();
+            else {
+                char line[112];
+                std::snprintf(line,sizeof line,"mode=resume paused_us=%llu\n",
+                    (unsigned long long)(suspend_started?clock_us()-suspend_started:0));
+                log_writer.submit(line);
+                suspend_started=0;
+            }
+            power_changed=false;fast=false;qmenu.speed_indicator(false);guest_buttons=0;chord.reset();front::reset_touch();gate=true;audio.close(true);
             auto_last=0;auto_healthy=0;
             if(suspended){if(menu_audio&&quick::menu_media_available)media::suspend_menu_audio();if(sram_ok&&!store_sram())log_writer.submit("suspend SRAM write failed\n");}
             else {if(menu_audio&&quick::menu_media_available){if(!media::start_menu_audio()){media::stop_menu_audio();quick::menu_media_available=false;qmenu.open_page(quick::Page::home);log_writer.submit("menu audio resume failed\n");}}else if(!menu_audio)restart_audio();deadline=double(sceKernelGetProcessTimeWide());fast_start=sceKernelGetProcessTimeWide();fast_frames=0;last_fps=fast_start;base_frames=frame_count;}}
@@ -562,12 +657,14 @@ int main(){
 #endif
         sceCtrlPeekBufferPositive(0,&pad,1);unsigned raw=pad.buttons,pressed=raw&~previous;previous=raw;
         auto touch=front::poll_touch(now);if(gate){if(!raw)gate=false;pressed=0;}
-        if(qmenu.open||qmenu.position>0){
+        // animate() can finish closing before this branch. Menu ownership
+        // must still be released even if the last animated frame was skipped.
+        if(menu_audio||qmenu.open||qmenu.position>0){
             auto_last=0;auto_healthy=0;
             if(!menu_audio)open_menu();
             bool menu_toggle=false;chord.update(raw,SCE_CTRL_START,SCE_CTRL_SELECT,menu_toggle);
             if(menu_toggle&&!gate){qmenu.toggle();gate=true;front::reset_touch();qmenu.cancel_touch();}
-            if(!gate){const bool capturing=qmenu.capture_buttons(raw);quick::Action act=capturing?quick::Action::none:qmenu.input(pressed);
+            if(qmenu.open && !gate){const bool capturing=qmenu.capture_buttons(raw);quick::Action act=capturing?quick::Action::none:qmenu.input(pressed);
                 if(!pressed){auto t=qmenu.touch(touch);if(act==quick::Action::none)act=t;}else{front::reset_touch();qmenu.cancel_touch();}
                 qmenu.scroll_input(raw,int(pad.ly)-128);apply_action(act);
                 if(qmenu.dirty){sync_menu_settings();auto_worker.enable(qmenu.settings.auto_resume!=0);store_menu_settings();}}
@@ -575,7 +672,22 @@ int main(){
                 if(!media::menu_active()){media::stop_menu_audio();quick::menu_media_available=false;qmenu.open_page(quick::Page::home);gate=true;log_writer.submit("menu audio output failed\n");}
                 else media::update_menu_audio(qmenu.settings,qmenu.open,sound);
             }
-            if(!qmenu.open&&qmenu.position<=0&&!exit_requested){if(quick::menu_media_available)media::stop_menu_audio();menu_audio=false;gate=true;chord.reset();front::reset_touch();restart_audio();deadline=double(sceKernelGetProcessTimeWide());fast_start=sceKernelGetProcessTimeWide();fast_frames=0;last_fps=fast_start;base_frames=frame_count;}
+            if(!qmenu.open&&qmenu.position<=0&&!exit_requested){
+                if(quick::menu_media_available)media::stop_menu_audio();
+                menu_audio=false;
+                gate=true;
+                chord.reset();
+                front::reset_touch();
+                restart_audio();
+                last_log=last_fps=fast_start=clock_us();
+                deadline=double(last_fps);
+                fast_frames=0;
+                base_frames=frame_count;
+                char line[128];
+                std::snprintf(line,sizeof line,"mode=%s menu_us=%llu audio_running=%u\n",
+                    fast?"fast-forward":"gameplay",(unsigned long long)(last_fps-menu_started),unsigned(audio.healthy()));
+                log_writer.critical(line);
+            }
             else if(!exit_requested){present();sceKernelDelayThreadCB(16667);}
             continue;
         }
@@ -614,13 +726,45 @@ int main(){
 #endif
         guest_buttons=eb::map_buttons(settings,filtered,physical);
         if(!consume_input && settings.analog){int dz=qmenu.settings.deadzone;if(128-int(pad.ly)>=dz)guest_buttons|=1u<<RETRO_DEVICE_ID_JOYPAD_UP;if(int(pad.ly)-128>dz)guest_buttons|=1u<<RETRO_DEVICE_ID_JOYPAD_DOWN;if(128-int(pad.lx)>=dz)guest_buttons|=1u<<RETRO_DEVICE_ID_JOYPAD_LEFT;if(int(pad.lx)-128>dz)guest_buttons|=1u<<RETRO_DEVICE_ID_JOYPAD_RIGHT;}
+        profiling=qmenu.settings.diagnostics;
+        eb_overdraw_profile(profiling);
+        if(profiling && !timing.frames)timing.started=std::max(now,last_log);
         present_frame=!fast||(fast_phase++%settings.fast_speed)==0;
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
-        wide_attempt=present_frame && (wide_enabled || wide_slide.active());
+        wide_attempt=present_frame && wide_enabled && eb_overdraw_scene()==0;
         eb_overdraw_begin(wide_attempt ? 1 : wide_enabled ? 2 : 0);
         if(present_frame){wide_visible=false;wide_upload_failed=false;waiting_for_map=closing_overlay=false;}
 #endif
-        const uint64_t began=sceKernelGetProcessTimeWide();retro_run();
+        const uint64_t began=clock_us();
+        if(profiling)timing.input+=began-std::max(now,timing.started);
+        retro_run();
+        const uint64_t run_end=clock_us();
+        if(profiling){
+            const unsigned* phases=eb_overdraw_timings();
+            timing.native+=phases[0];
+            timing.scene+=phases[1];
+            timing.sprites+=phases[2];
+            timing.scenery+=phases[3];
+            timing.compose+=phases[4];
+            timing.run+=run_end-began;
+            timing.peak=std::max(timing.peak,run_end-began);
+            ++timing.frames;
+            timing.fast_frames+=fast;
+            timing.field_frames+=eb_overdraw_scene()==0;
+            timing.extended+=eb_overdraw_field_lines()!=0;
+            timing.audio_inactive+=!audio.healthy() && (!fast||qmenu.settings.fast_audio);
+            timing.over_budget+=run_end-began>1000000.0/(core_fps*(fast?settings.fast_speed:1));
+        }
+#ifdef EARTHBOUND_WIDE_EXPERIMENT
+        static unsigned last_scene=99;
+        const unsigned scene=eb_overdraw_scene();
+        if(scene!=last_scene){
+            const char* names[]={"field","startup-fixed","encounter-or-exit","battle-return","scripted-camera","fixed-layout"};
+            char event[240];std::snprintf(event,sizeof event,"presentation frame=%llu scene=%s signals=%x wide_pref=%u border_px=%.2f extended_calls=%u\n",
+                (unsigned long long)frame_count,names[std::min(scene,5u)],eb_overdraw_signals(),unsigned(wide_enabled),wide_slide.border(),eb_overdraw_passes());
+            log_writer.submit(event);last_scene=scene;
+        }
+#endif
 #ifdef EARTHBOUND_WIDE_EXPERIMENT
         if(wide_attempt){
             unsigned status=eb_overdraw_status();
@@ -632,7 +776,7 @@ int main(){
             }
             previous_reason=status;
             if(status)++wide_counts[status];
-            if(wide_visible)++wide_counts[0];
+            if(wide_visible && wide_slide.active() && eb_overdraw_scene()==0)++wide_counts[0];
             field_lines+=eb_overdraw_field_lines();
             replay_lines+=eb_overdraw_replay_lines();
             mismatch_lines+=eb_overdraw_mismatch_lines();
@@ -641,25 +785,41 @@ int main(){
             if(eb_overdraw_unsafe_overlay())++overlay_fallbacks;
             masked_tiles+=eb_overdraw_masked_tiles();
             recovered_objects+=eb_overdraw_restored_objects();
-            const auto duration=sceKernelGetProcessTimeWide()-began;
+            const auto duration=run_end-began;
             wide_time+=duration;
             wide_peak=std::max(wide_peak,duration);
             ++wide_frames;
         }
 #endif
+        const uint64_t control_start=profiling?clock_us():0;
         if(!fast||qmenu.settings.fast_audio)audio.end_frame();
+        if(profiling)timing.audio_control+=clock_us()-control_start;
         ++frame_count;
         const uint64_t after=sceKernelGetProcessTimeWide(),duration=after-began;longest=std::max(longest,duration);if(duration>uint64_t(1500000.0/core_fps))++slow_frames;
         if(fast && qmenu.settings.fast_audio){++fast_frames;if(after-fast_start>=100000){const double achieved=std::clamp(fast_frames*1000000.0/(core_fps*(after-fast_start)),.5,double(settings.fast_speed));audio.set_accelerated(achieved);fast_frames=0;fast_start=after;}}
         if(after-last_fps>=1000000){measured_fps=float((frame_count-base_frames)*1000000.0/(after-last_fps));base_frames=frame_count;last_fps=after;}
         static constexpr unsigned auto_seconds[]{30,60,120,180,240,300,600};
         if(auto_enabled&&!fast&&duration<uint64_t(900000.0/core_fps))auto_healthy=std::min(auto_healthy+1,120u);else auto_healthy=0;
+        const uint64_t storage_start=profiling?clock_us():0;
         if(quick::auto_worker_available&&auto_enabled&&auto_healthy>=120&&auto_elapsed>=uint64_t(auto_seconds[auto_interval])*1000000&&after>=auto_retry){
             auto_retry=after+10000000;auto_healthy=0;if(auto_worker.submit())qmenu.auto_save_started();else log_writer.submit("automatic checkpoint not queued (busy or incompatible)\n");}
-        if(qmenu.settings.diagnostics&&after-last_log>=5000000){log_stats("periodic",after-start);last_log=after;}
+
         if(after-last_save>=5000000){if(sram_ok&&!store_sram())log_writer.submit("SRAM write failed\n");last_save=after;}
-        uint64_t wake=sceKernelGetProcessTimeWide();deadline=eb::advance_deadline(deadline,core_fps,fast?settings.fast_speed:1,wake);
-        while(!power_changed&&double(wake)<deadline){sceKernelDelayThreadCB(unsigned(deadline-double(wake)));wake=sceKernelGetProcessTimeWide();}
+        uint64_t wake=clock_us();
+        if(profiling){
+            timing.maintenance+=wake-run_end;
+            timing.storage+=wake-storage_start;
+        }
+        deadline=eb::advance_deadline(deadline,core_fps,fast?settings.fast_speed:1,wake);
+        const uint64_t sleep_start=wake;
+        while(!power_changed&&double(wake)<deadline){sceKernelDelayThreadCB(unsigned(deadline-double(wake)));wake=clock_us();}
+        if(profiling){
+            timing.idle+=wake-sleep_start;
+            if(wake-last_log>=5000000){
+                log_stats("periodic",wake-start);
+                last_log=wake;
+            }
+        }
     }
     audio.close(true);if(quick::menu_media_available)media::stop_menu_audio();
     auto_worker.close();if(auto_worker.poll()<0)log_writer.critical("automatic checkpoint worker failed\n");

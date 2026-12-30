@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "quick_menu.h"
+#include "data_dir.h"
 #include "localization.h"
 #include <algorithm>
 #include <zlib.h>
@@ -31,7 +32,7 @@ constexpr CreditLine credits[]{
     {"Original game",true},{"Shigesato Itoi"},{"Nintendo"},{"HAL Laboratory"},
     {"SNES emulation",true},{"Snes9x team"},{"Snes9x 2005 contributors"},{"libretro contributors"},
     {"Tools and libraries",true},{"xerpi / libvita2d"},{"VitaSDK contributors"},
-    {"References",true},{"CoilSnake contributors - map format"},{"RetroArch contributors - audio reference"},
+    {"References",true},{"CoilSnake contributors - map format"},{"Herringway / ebsrc - scene reference"},{"RetroArch contributors - audio reference"},
     {"Special Thanks",true},{"deebs"},{"in_fires"},
     {"Other libraries",true},{"Brad Conte - SHA-256"},{"Jean-loup Gailly and Mark Adler - zlib"},
     {"Fonts",true},{"Fredoka"},{"Pixelify Sans"},{"DejaVu Sans"}
@@ -213,11 +214,7 @@ void Menu::draw_startup_error(bool save_error,unsigned,unsigned) const {
     text(title,55,80,palette().cream,"EarthBound");
     text(heading,55,135,palette().sunflower,save_error?"Save could not be read":"ROM could not be loaded");
     text(label,55,182,palette().cream,save_error?"Check your SRAM and backup before continuing.":"Copy your uncompressed ROM to:");
-#ifdef EARTHBOUND_WIDE_EXPERIMENT
-    text(small,55,217,palette().rose,save_error?"ux0:data/earthbound-wide/earthbound.srm":"ux0:data/earthbound-wide/earthbound.sfc");
-#else
-    text(small,55,217,palette().rose,save_error?"ux0:data/earthbound/earthbound.srm":"ux0:data/earthbound/earthbound.sfc");
-#endif
+    text(small,55,217,palette().rose,save_error?EB_DATA_DIR "/earthbound.srm":EB_DATA_DIR "/earthbound.sfc");
     text(label,55,493,palette().sunflower,"@press_cross_or_circle_to_exit");
 }
 

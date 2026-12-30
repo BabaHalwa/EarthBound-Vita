@@ -7,3 +7,7 @@ third-party/libvita2d: https://github.com/xerpi/libvita2d at a8f15ab09d5233f0a4e
 The inherited gpsp-native source is taken from the owner's Mother 3 Vita checkout at ec833cf. No gpSP runtime is linked into EarthBound. SHA-256 and font sources/notices are retained within that directory. VitaSDK and its libraries are external build dependencies; retain their upstream notices when redistributing them. The final VPK includes the eight applicable license files and project credits.
 
 CoilSnake MapModule.py and Tile-Data documentation were map-format references for independently written EarthBound reconstruction. The inherited Mother 3 widescreen implementation acknowledges Mother3Recomp as a design reference; EarthBound reuses the Mother 3 design and controls, not Mother3Recomp source. No code from Reverb or the bsnes-HD patch is incorporated.
+
+Automatic scene presentation uses read-only numeric RAM-label and control-flow references from Herringway/ebsrc at c51104fc80641c14a26983a6b0d5a45210c9481d. No ebsrc source is incorporated. See vita-snes/PRESENTATION.md.
+
+The seven libvita2d shader objects in libvita2d/shader/compiled are the exact files tracked by the pinned upstream revision. The upstream Makefile links them into libvita2d.a. Their corresponding Cg sources are in libvita2d/shader and the MIT notice is in third-party/libvita2d/LICENSE.

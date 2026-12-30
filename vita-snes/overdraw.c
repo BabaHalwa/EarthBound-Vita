@@ -14,6 +14,51 @@ static SGFX native_gfx;
 static bool wide_requested, render_wide;
 static unsigned covered, reason;
 
+// Elapsed microseconds per guest frame. Host builds can inject a clock
+// for profiling without changing the stock Libretro timing contract.
+#ifdef VITA
+#include <psp2/kernel/processmgr.h>
+#define EB_CLOCK() sceKernelGetProcessTimeWide()
+#elif defined(EB_HOST_TIMING)
+#include <time.h>
+static uint64_t host_clock(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+#define EB_CLOCK() host_clock()
+#else
+#define EB_CLOCK() 0
+#endif
+enum { native_us, scene_us, sprites_us, scenery_us, compose_us, phase_count };
+static unsigned frame_us[phase_count];
+static bool profile;
+void eb_overdraw_profile(unsigned enabled) { profile = enabled != 0; }
+const unsigned *eb_overdraw_timings(void) { return frame_us; }
+static uint64_t tick(void) { return profile ? EB_CLOCK() : 0; }
+static void elapsed(unsigned phase, uint64_t start)
+{
+   if (profile) frame_us[phase] += (unsigned)(EB_CLOCK() - start);
+}
+// USA retail WRAM labels independently resolved from ebsrc's RAM layout.
+// Observe only: never change game flags or actor/script execution.
+static unsigned scene = 1, scene_stable, scene_passes;
+static bool scene_seen_field, scene_battle_hold, scene_script_hold, scene_frame_ready;
+unsigned eb_overdraw_scene(void) { return scene; }
+unsigned eb_overdraw_passes(void) { return scene_passes; }
+unsigned eb_overdraw_signals(void) {
+   return ((READ_2BYTES(Memory.RAM+0x4dc2)==0xffff)||(READ_2BYTES(Memory.RAM+0x4dc2)==1)) |
+      ((READ_2BYTES(Memory.RAM+0x9643)==1)<<1) |
+      (((READ_2BYTES(Memory.RAM+0x5d60)>0)&&(READ_2BYTES(Memory.RAM+0x5d60)<=120))<<2) |
+      ((READ_2BYTES(Memory.RAM+0x4dba)==1)<<3) |
+      ((READ_2BYTES(Memory.RAM+0x98a5)==2)<<4);
+}
+void eb_overdraw_reset_scene(void) {
+   scene=1; scene_stable=0; scene_seen_field=false;
+   scene_battle_hold=scene_script_hold=scene_frame_ready=false;
+}
+
 // The USA game's sprite writer computes a signed X before narrowing it to
 // a byte. The writer skips positive X >= 256. Record those live entries
 // in the matching staging buffer and consume them only on its OAM DMA.
@@ -98,6 +143,7 @@ void eb_overdraw_begin(int enabled)
 {
    // Fast-forward can skip presentation while the game still builds
    // the next frame's OAM. Keep tracking its DMA on those frames.
+   memset(frame_us, 0, sizeof frame_us);
    render_wide = enabled == 1;
    wide_requested = enabled != 0;
    if (!wide_requested) {
@@ -123,12 +169,12 @@ unsigned eb_overdraw_waiting(void) { return waiting_for_map; }
 
 unsigned eb_overdraw_status(void)
 {
-   return reason ? reason : covered == rows ? 0 : 1;
+   return scene ? 0 : reason ? reason : covered == rows ? 0 : 1;
 }
 
 const uint16_t *eb_overdraw_get(void)
 {
-   return render_wide && !unsafe_overlay && !eb_overdraw_status() ? &wide_image[0][padding] : NULL;
+   return render_wide && !scene && !unsafe_overlay && !eb_overdraw_status() ? &wide_image[0][padding] : NULL;
 }
 
 // US HiROM. Each map row belongs to one of eight interleaved banks.
@@ -178,6 +224,39 @@ static bool field_layout(unsigned first, unsigned end)
    return true;
 }
 
+// Scene policy uses battle ownership flags, encounter countdown/contact,
+// verified field layout and party ownership, not a generic input-lock byte.
+static void update_scene(unsigned first, unsigned end) {
+   if (end<=first || end>rows) return;
+   unsigned signals=eb_overdraw_signals();
+   unsigned camera_mode=READ_2BYTES(Memory.RAM+0x98a5);
+   bool scripted=camera_mode==2 || (camera_mode==1 &&
+      READ_2BYTES(Memory.RAM+0x98a7)>0);
+   bool ready=field_layout(first,end) && PPU.Brightness==15 &&
+      Memory.RAM[0x98a3]>0 && Memory.RAM[0x98a3]<=6 &&
+      Memory.RAM[0x98a4]>0 && Memory.RAM[0x98a4]<=6;
+   if (!first) scene_frame_ready=true;
+   scene_frame_ready = scene_frame_ready && ready;
+   if (signals&15) {
+      scene_battle_hold=true; scene_stable=0;
+      scene=(signals&2)?3:2;
+   } else if (scripted) {
+      scene_script_hold=true;scene_stable=0;scene=4;
+   } else if (!scene_frame_ready) {
+      scene_stable=0;
+      scene=scene_battle_hold?3:scene_script_hold?4:scene_seen_field?5:1;
+   } else if (end==rows) {
+      scene_seen_field=true;
+      // After a battle/sequence, require a clean field without pending UI.
+      if ((scene_battle_hold||scene_script_hold) &&
+          READ_2BYTES(Memory.RAM+0x88e0)!=0xffff) scene_stable=0;
+      else if(scene_stable<6) ++scene_stable;
+      if (scene_stable>=6) {
+         scene=0;scene_battle_hold=scene_script_hold=false;
+      }
+   }
+}
+
 // The 32-column BG3 text map belongs to the native viewport. It can
 // change independently of the validated, scrolling BG1/BG2 world.
 static bool field_overlay(void)
@@ -191,35 +270,25 @@ static bool field_overlay(void)
    return false;
 }
 
-// EarthBound blanks sectors whose tileset differs from the current one.
+// EarthBound fills foreign-tileset sectors with the active arrangement zero.
 // This is also how the game isolates rooms packed alongside one another.
-static unsigned field_tile(int x, int y, unsigned tileset)
+// Resolve a complete 32-pixel map cell once per horizontal run.
+// The live arrangement and both VRAM layers are still read every frame.
+static unsigned field_cell(int x, int y, unsigned tileset, unsigned count)
 {
-   if (x < 0 || x >= 1024 || y < 0 || y >= 1280) {
-      // The game fills the space north of Onett with arrangement zero.
-      // Use its live tileset and let the native comparison verify it.
-      ++masked_tiles;
-      return READ_2BYTES(Memory.RAM + 0x18000 + 2 * ((y & 3) * 4 + (x & 3)));
-   }
-   if ((Memory.ROM[0x17a800 + (y / 16) * 32 + x / 32] >> 3) != tileset) {
-      ++masked_tiles;
+   if (x < 0 || x >= 1024 || y < 0 || y >= 1280 ||
+       (Memory.ROM[0x17a800 + (y >> 4) * 32 + (x >> 5)] >> 3) != tileset) {
+      masked_tiles += count;
       return 0;
    }
-   unsigned cell = map_cell(x / 4, y / 4);
+   unsigned cell = map_cell(x >> 2, y >> 2);
    if (cell >= 1024) { reason = 3; return 0; }
-   unsigned index = cell * 16 + (y & 3) * 4 + (x & 3);
-   return READ_2BYTES(Memory.RAM + 0x18000 + 2 * index);
+   return cell;
 }
 
 static unsigned foreground(unsigned tile)
 {
    return (tile & 1023) < 384 ? tile | 0x2000 : 0;
-}
-
-static unsigned screen_tile(unsigned base, unsigned x, unsigned y)
-{
-   unsigned index = (x & 31) + (y & 31) * 32 + (x & 32) * 32;
-   return READ_2BYTES(Memory.VRAM + base + 2 * index);
 }
 
 static void draw_field(unsigned first, unsigned end, int camera_x, int camera_y)
@@ -233,14 +302,26 @@ static void draw_field(unsigned first, unsigned end, int camera_x, int camera_y)
       if (lines > end - y) lines = end - y;
       // Floor division keeps partial negative rows in the preceding tile.
       int ty = (world_y - (world_y & 7)) / 8;
-      for (int tx = (left - (left & 7)) / 8; tx <= (right - 1) / 8; ++tx) {
-         unsigned tile = field_tile(tx, ty, tileset);
-         if (reason) return;
+      const int last = (right - 1) / 8;
+      const unsigned row = (ty & 31) * 32;
+      const uint8_t *arrangement = NULL;
+      for (int tx = (left - (left & 7)) / 8; tx <= last; ++tx) {
+         if (!arrangement || !(tx & 3)) {
+            unsigned count = MIN(4 - (tx & 3), last - tx + 1);
+            unsigned cell = field_cell(tx, ty, tileset, count);
+            if (reason) return;
+            arrangement = Memory.RAM + 0x18000 + cell * 32 + (ty & 3) * 8;
+         }
+         unsigned tile = READ_2BYTES(arrangement + (tx & 3) * 2);
          unsigned front = foreground(tile);
          int x = tx * 8 - left;
          if (x < margin + 256 && x + 8 > margin) {
-            if (screen_tile(0x7000, tx, ty) != tile ||
-                screen_tile(0xb000, tx, ty) != front) { reason = 4; return; }
+            unsigned offset = 2 * (row + (tx & 31) + (tx & 32) * 32);
+            if (READ_2BYTES(Memory.VRAM + 0x7000 + offset) != tile ||
+                READ_2BYTES(Memory.VRAM + 0xb000 + offset) != front) {
+               reason = 4;
+               return;
+            }
             if (x >= margin && x + 8 <= margin + 256) continue;
          }
          unsigned skip = x < 0 ? -x : 0;
@@ -275,6 +356,29 @@ static void shift_windows(void)
             if (clip->Right[i][bg] == 256 + margin) clip->Right[i][bg] += margin;
          }
    }
+   // EarthBound's dedicated BG3 interface map is only 256 pixels wide.
+   // Preserve world/effect layers in the wings without wrapping text boxes.
+   bool text_layer = PPU.BGMode == 1 && PPU.BG[2].SCBase == 0x7c00 &&
+      !PPU.BG[2].SCSize && !PPU.BG[2].BGSize && PPU.BG[2].NameBase == 0x6000;
+   for (unsigned y = 0; text_layer && y < rows; ++y)
+      if (LineData[y].BG[2].HOffset || LineData[y].BG[2].VOffset != 1)
+         text_layer = false;
+   if (text_layer)
+      for (unsigned screen = 0; screen < 2; ++screen) {
+         ClipData *clip = &IPPU.Clip[screen];
+         // Intersect existing windows rather than replacing their masks.
+         if (!clip->Count[2]) {
+            clip->Count[2] = 1;
+            clip->Left[0][2] = margin;
+            clip->Right[0][2] = margin + 256;
+         } else
+            for (unsigned i = 0; i < clip->Count[2]; ++i) {
+               clip->Left[i][2] = MAX(clip->Left[i][2], margin);
+               clip->Right[i][2] = MIN(clip->Right[i][2], margin + 256);
+               if (clip->Left[i][2] > clip->Right[i][2])
+                  clip->Left[i][2] = clip->Right[i][2];
+            }
+      }
 }
 
 static void replay_segment(unsigned first, unsigned end)
@@ -311,8 +415,15 @@ static void replay_segment(unsigned first, unsigned end)
 void S9xUpdateScreen(void)
 {
    int first = IPPU.PreviousLine, end = IPPU.CurrentLine;
+   uint64_t start = tick();
    eb_original_update();
-   if (!render_wide || reason) return;
+   elapsed(native_us, start);
+   start = tick();
+   update_scene(first,end);
+   elapsed(scene_us, start);
+   if (!render_wide || scene || reason) return;
+   ++scene_passes;
+   start = tick();
    if (first != (int)covered || end <= first || end > rows) {
       reason = 1;
       return;
@@ -343,8 +454,10 @@ void S9xUpdateScreen(void)
    GFX.DB = &wide_depth[0][padding];
    GFX.PPL = stride;
    GFX.PixSize = 1;
-   bool field = field_layout(first, end);
+   bool field = scene_frame_ready;
    bool overlay = field_overlay();
+   elapsed(scene_us, start);
+   start = tick();
    memcpy(native_objects, PPU.OBJ, sizeof native_objects);
    if (field && first == 0 && end == rows && !PPU.OAMPriorityRotation)
       restore_edge_objects();
@@ -360,15 +473,25 @@ void S9xUpdateScreen(void)
    if (field) {
       for (int line = first; line < end; ++line) {
          memset(wide_depth[line], 0, stride);
-         for (unsigned col = 0; col < wide_width; ++col)
+         for (unsigned col = 0; col < margin; ++col) {
             wide_image[line][padding + col] = IPPU.ScreenColors[0];
+            wide_image[line][padding + wide_width - 1 - col] = IPPU.ScreenColors[0];
+         }
       }
+      // The native center replaces this region. Keep the sprite tile
+      // budget and ordering, but skip fully covered tiles in the scratch pass.
+      eb_skip_center = true;
       DrawOBJS(false, SUB_SCREEN_DEPTH);
+      eb_skip_center = false;
+      elapsed(sprites_us, start);
+      start = tick();
       BG.TileSize = 8;
       BG.NameSelect = BG.StartPalette = 0;
       BG.DirectColourMode = false;
       draw_field(first, end, (int16_t)LineData[first].BG[0].HOffset,
                  (int16_t)LineData[first].BG[0].VOffset);
+      elapsed(scenery_us, start);
+      start = tick();
       if (reason) {
          mismatch_lines += end - first;
          waiting_for_map = true;
@@ -402,4 +525,5 @@ void S9xUpdateScreen(void)
    for (int line = first; line < end; ++line)
       memcpy(wide_image[line] + padding + margin, GFX.Screen + line * GFX.Pitch2, 512);
    covered = end;
+   elapsed(compose_us, start);
 }

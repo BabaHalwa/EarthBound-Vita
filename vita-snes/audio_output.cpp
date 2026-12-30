@@ -88,6 +88,7 @@ void AudioOutput::close(bool fade) {
         sceKernelDeleteThread(thread_);
         thread_ = -1;
     }
+    primed_.store(false, std::memory_order_relaxed);
     if (port_ >= 0) {
         if (fade && output_result_.load(std::memory_order_relaxed)>=0)
             device_buffers_.submit([&](Block& block) {
@@ -210,10 +211,10 @@ void AudioOutput::push(const std::int16_t* samples, std::size_t count) {
 
 void AudioOutput::end_frame() {
     const auto depth = ring_.depth();
-    if (!primed_.load(std::memory_order_acquire)) return;
+    if (!healthy()) return;
     queued_min_ = std::min(queued_min_, depth);
     queued_max_ = std::max(queued_max_, depth);
-    if (accelerated_) return;
+    if (accelerated_ || !primed_.load(std::memory_order_acquire)) return;
     // Smooth the once-per-SNES-frame queue measurement. One device block of
     // deadband avoids reacting to the worker's block cadence.
     filtered_depth_ += (static_cast<int>(depth) * 256 - filtered_depth_) / 64;
@@ -230,6 +231,13 @@ void AudioOutput::end_frame() {
 
 void AudioOutput::log(diagnostic::Buffer* output) {
     const auto depth = ring_.depth();
+    const unsigned gaps = underruns_.load(std::memory_order_relaxed);
+    output->print("audio_interval running=%u port=%d underruns=%u rejected=%llu drops=%llu\n",
+        unsigned(healthy()),port_,gaps-last_gaps_,
+        (unsigned long long)(rejected_-last_rejected_), (unsigned long long)(dropped_-last_dropped_));
+    last_gaps_=gaps;
+    last_rejected_=rejected_;
+    last_dropped_=dropped_;
     output->print( "audio queued=%u queue_min=%u queue_max=%u primed=%u correction_ppm=%d "
                  "source_hz=%u input_frames=%llu resampled_frames=%llu clipped_samples=%llu "
                  "config_blocks=%d config_rate=%d config_mode=%d volume_rc=%08x submitted_frames=%u consumed_frames=%u silence_frames=%u underruns=%u grace_recovered=%u dropped_frames=%llu rejected_source_frames=%llu output_rc=%08x error=%08x\n", depth,

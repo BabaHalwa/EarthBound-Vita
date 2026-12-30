@@ -33,7 +33,8 @@ private:
     std::atomic<bool> running_{false}, paused_{false}, primed_{false};
     std::atomic<unsigned> underruns_{0}, submitted_{0}, consumed_{0}, silence_{0};
     std::atomic<int> error_{0};
-    std::uint64_t rejected_ = 0;
+    std::uint64_t rejected_ = 0, last_rejected_ = 0, last_dropped_ = 0;
+    unsigned last_gaps_=0;
     std::atomic<unsigned> grace_recovered_{0};
     std::atomic<int> output_result_{0};
     unsigned source_rate_ = 0;

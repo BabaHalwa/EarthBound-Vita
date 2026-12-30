@@ -2,7 +2,7 @@
 # User-owned source assets authorized for this project.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=${1:-build-earthbound-wide/media}
+out=${1:-build-earthbound-release/media}
 mkdir -p "$out"
 sounddir=sound
 video=video/earthbound-intro.mp4

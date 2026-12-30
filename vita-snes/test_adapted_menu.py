@@ -259,7 +259,7 @@ int main(){
  menu.settings.auto_resume=1;menu.input(SCE_CTRL_DOWN);before=menu.settings.auto_interval;menu.input(SCE_CTRL_LEFT);assert(menu.settings.auto_interval==before-1);
  menu.open_page(quick::Page::system);frame();for(int i=0;i<6;++i)menu.input(SCE_CTRL_DOWN);assert(menu.input(SCE_CTRL_CROSS)==quick::Action::fast_toggle);
  quick::menu_media_available=true;menu.open_page(quick::Page::audio);frame();menu.input(SCE_CTRL_DOWN);before=menu.settings.menu_music;menu.input(SCE_CTRL_CROSS);assert(menu.settings.menu_music!=before);
- menu.shutdown();puts("Adapted menu: themes, settings migration, save confirmation, display, mapping, touch editor, autosave, fast-forward and media controls passed");
+ menu.shutdown();puts("Adapted menu: themes, settings compatibility, save confirmation, display, mapping, touch editor, autosave, fast-forward and media controls passed");
 }
 '''
 (p/'test.cpp').write_text(head+core+draw+texture+test)

@@ -168,12 +168,13 @@ public:
             const Frame frame{samples[2 * i], samples[2 * i + 1]};
             if (!seeded_) { history_.fill(frame); seeded_ = true; }
             head_ = (head_ - 1) & (taps - 1);
-            history_[head_] = frame;
+            // Mirror the ring so each convolution reads contiguous samples.
+            history_[head_] = history_[head_ + taps] = frame;
             while (phase_ < unit) {
                 const auto& weights = (*active_filter_)[phase_ >> (32 - phase_bits)];
                 int left = 0, right = 0;
                 for (unsigned tap = 0; tap < taps; ++tap) {
-                    const auto& sample = history_[(head_ + tap) & (taps - 1)];
+                    const auto& sample = history_[head_ + tap];
                     left += sample[0] * weights[tap];
                     right += sample[1] * weights[tap];
                 }
@@ -199,7 +200,7 @@ private:
     const Filter* active_filter_=&filter_;
     unsigned source_rate_=0,prepared_rate_=0;
     double speed_=1;
-    std::array<Frame, taps> history_{};
+    std::array<Frame, 2 * taps> history_{};
     std::uint64_t nominal_step_ = 0, step_ = 0, phase_ = 0;
     unsigned head_ = 0, clipped_ = 0;
     bool seeded_ = false;

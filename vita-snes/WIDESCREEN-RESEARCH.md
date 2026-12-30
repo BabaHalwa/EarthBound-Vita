@@ -1,11 +1,4 @@
-# EarthBound Wide Test 00.09
-
-Install earthbound-wide-test.vpk with VitaShell. The experimental title is
-EBWD00001. Copy your tested USA ROM to ux0:data/earthbound-wide/earthbound.sfc.
-The test uses the existing wide folder for SRAM, states, settings, optional
-media and earthbound.log. To start from a standard save, copy earthbound.srm
-from ux0:data/earthbound/ only if the destination has no save or backup you
-want to keep. The standard title is EBVT00001.
+# EarthBound Vita widescreen
 
 Open the quick menu with Start + Select. Under Display, select Wide
 below Theme and press Cross, Left or Right, or tap its switch. Square
@@ -29,36 +22,12 @@ frame. Wide output uses 342x224 with a 7:6 pixel aspect ratio. The normal
 view uses your selected display scale. The Vita quick menu and thumbnails
 use the native image.
 
-The experiment attempts every game scene. During a blank or unverified map
-load the native view can appear briefly. The wide switch stays on and the
-borders slide open as soon as the next valid image arrives. In the bedroom
-the left wall and door should appear as the borders slide open. Walk left to the
-hallway, then continue through the house. Outside, move toward and away from
-the police roadblock. Watch the right edge of the police car and barricades.
-The renderer now retains all the rejected pieces even when multiple
-objects use the same destination slot. Fast-forward tracks sprite
-writes between presented frames.
-Characters that the game stops generating can still appear abruptly.
-Walk up to the north ledge behind the small house near the meteor.
-Move left and right along the ridge, then head back down. Check the
-sky, flowers, cliff and the characters by the crater on both sides.
-The new signed scroll handling keeps the verified field path active
-when the camera moves above the top edge of the map.
-
-In a verified field, the game draws its command list, HP and money
-panels and dialogue in the native center. The extra scenery and objects
-remain visible at both sides. If the renderer cannot verify the world
-under a field overlay, the two borders close over the last valid sides
-while the interface continues updating. They reopen when safe.
-With default Vita mappings, Circle sends SNES A, Cross sends B,
-Triangle sends X and L sends L. Open the command list and cancel it
-near the roadblock, then talk to the officer. Check that neither the
-text nor a second copy of a panel appears in the margins.
-
-Other scenes can still show repeated tiles, missing objects and incomplete
-effects at the edges. A blank screen can have blank margins. Try the opening, indoor rooms, dialogue,
-outdoor walks, encounters and battles. Use the same switch to return to
-normal if a scene becomes unusable.
+Startup, battles and recognized scripted cameras use the native view.
+After six stable field frames, the sides reopen if Wide is enabled.
+The renderer verifies the live map before showing additional scenery.
+During room changes or unsupported effects the view can close temporarily.
+Characters can appear suddenly when the game activates them near the screen.
+See PRESENTATION.md for the exact scene rules.
 
 The log records activation, presentations, incomplete scanlines, unsupported
 geometry, window bounds, texture failures, map reconstruction and PPU line
@@ -73,6 +42,4 @@ microseconds cover retro_run including the video callback on attempted frames.
 Measured FPS is the frontend's recent guest frame rate. Compare performance
 and audio with the switch on and off at normal speed.
 
-Build with bash vita-snes/build-wide-research.sh after preparing the pinned
-libvita2d as described by build-frontend.sh. See HOST-OVERDRAW.md for the
-host scenario, data layout and design references.
+Build with bash vita-snes/build-release.sh. See HOST-OVERDRAW.md for the renderer design.

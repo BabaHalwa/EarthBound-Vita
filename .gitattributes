@@ -6,3 +6,4 @@
 *.mp4 binary
 *.bin binary
 *.ttf binary
+*.o binary

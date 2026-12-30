@@ -11,7 +11,7 @@ if 'eb_original_update' in source:
     raise ValueError('Start from a clean copy of gfx.c')
 source = source.replace('void S9xUpdateScreen(void)\n{', 'static void eb_original_update(void)\n{')
 # Only the extra pass uses the wider OBJ clipping bounds.
-source = source.replace('void S9xSetupOBJ(void)', 'static int obj_bound = 256;\nvoid S9xSetupOBJ(void)')
+source = source.replace('void S9xSetupOBJ(void)', 'static bool eb_skip_center;\nstatic int obj_bound = 256;\nvoid S9xSetupOBJ(void)')
 source = source.replace('HPos <= 256)', 'HPos <= obj_bound)')
 source = source.replace('GFX.OBJWidths[S] >= 257)', 'GFX.OBJWidths[S] >= obj_bound + 1)')
 source = source.replace('(257 - HPos + 7)', '(obj_bound + 1 - HPos + 7)')
@@ -24,6 +24,8 @@ source = source.replace('X <= 256 && X < PPU.OBJ', 'X <= obj_bound && X < PPU.OB
 source = source.replace('--t < 0 || X == 256)', '--t < 0 || X == obj_bound)')
 source = source.replace('for (S = GFX.OBJLines[Y].OBJ[I].Sprite; S >= 0 && I < 32; S = GFX.OBJLines[Y].OBJ[++I].Sprite)',
                         'for (; I < 32 && (S = GFX.OBJLines[Y].OBJ[I].Sprite) >= 0; ++I)')
+source = source.replace('            if (X >= NextPos)',
+                        '            if (eb_skip_center && X >= 43 && X + 8 <= 299) continue;\n            if (X >= NextPos)', 1)
 # The original renderer uses a fixed width in its tile, affine and
 # backdrop loops. Only the scratch pass sets obj_bound to 342.
 source = source.replace('Right = 256', 'Right = obj_bound')

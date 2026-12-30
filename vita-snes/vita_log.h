@@ -8,7 +8,7 @@
 
 // A single bounded slot keeps storage I/O off the emulation and audio threads.
 class VitaLog {
-    char slot_[2048]{};
+    char slot_[3072]{};
     std::atomic<int> pending_{0};
     std::atomic<bool> stop_{false};
     std::atomic<unsigned> failures_{0};
@@ -30,16 +30,8 @@ class VitaLog {
         return error ? error : result;
     }
     void write_slot() {
-#if defined(EARTHBOUND_WIDE_EXPERIMENT)
-        const char* log_path = "ux0:data/earthbound-wide/earthbound.log";
-        const char* fallback_path = "ux0:data/earthbound-wide-log-error.txt";
-#elif defined(EARTHBOUND_PLUS)
-        const char* log_path = "ux0:data/earthbound-plus/earthbound.log";
-        const char* fallback_path = "ux0:data/earthbound-plus-log-error.txt";
-#else
         const char* log_path = "ux0:data/earthbound/earthbound.log";
-        const char* fallback_path = "ux0:data/earthbound-log-error.txt";
-#endif
+        const char* fallback_path = "ux0:data/earthbound/earthbound-log-error.txt";
         const int rc = append(log_path, slot_);
         if (rc < 0) {
             failures_.fetch_add(1, std::memory_order_relaxed);
